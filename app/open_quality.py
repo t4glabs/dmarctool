@@ -5,10 +5,15 @@ to app.click_quality. Uses the same raw per-event log approach (see
 ses_campaign_opens in schema.sql, populated by app.ses_events), but the
 available signals are weaker than for clicks:
 
-  - a user-agent that names a known image-proxy/scanner (most reliably
-    Gmail's own image proxy, "GoogleImageProxy", which openly identifies
-    itself), or an obviously non-browser HTTP client.
+  - a user-agent that names a known corporate security scanner, or an
+    obviously non-browser HTTP client.
   - an implausible number of opens from one recipient on one campaign.
+
+Gmail's own image proxy ("GoogleImageProxy") is NOT automated: Gmail fetches
+images through it when the reader opens the message, not on arrival. Checked
+2026-11-25 on aikyamjobs.org's sends: only ~10% of Gmail recipients ever
+fetched through it, a median of hours after the send. Counting it as
+automated threw away nearly every Gmail open.
 
 There is deliberately no "opened without clicking" signal here -- unlike
 clicking, not clicking is completely normal, so it carries no information.
@@ -31,13 +36,12 @@ spirit as content_scoring.py's heuristics.
 # click_quality's.
 EXCESSIVE_OPENS_PER_RECIPIENT = 5
 
-# Substrings seen in image-proxy/scanner user-agents, or in obviously
-# non-browser HTTP clients. "googleimageproxy" is the one genuinely reliable
-# signal here -- Gmail's proxy identifies itself openly. The rest overlap
-# with click_quality's scanner list since the same security gateways that
-# pre-visit links often pre-fetch images too.
+# Substrings seen in security-scanner user-agents, or in obviously
+# non-browser HTTP clients. These overlap with click_quality's scanner list
+# since the same security gateways that pre-visit links often pre-fetch
+# images too.
 _AUTOMATED_USER_AGENT_SUBSTRINGS = (
-    "googleimageproxy", "mimecast", "proofpoint", "barracuda", "forcepoint",
+    "mimecast", "proofpoint", "barracuda", "forcepoint",
     "trendmicro", "trend micro", "symantec", "messagelabs", "zscaler",
     "fireeye", "checkpoint", "sophos", "ironport",
     "python-requests", "curl/", "go-http-client", "wget/", "okhttp",

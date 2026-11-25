@@ -2076,7 +2076,14 @@ def reattribute_provider_rows(conn, matches: dict, provider: str) -> int:
     col, tables = _PROVIDER_TABLES[provider]
     categories = _PROVIDER_ITEM_CATEGORIES[provider]
     changed = 0
+    spam_history_changed = set()
     for name, (owner_id, _owner_name) in matches.items():
+        if provider == "postmaster":
+            losers = {r[0] for r in conn.execute(
+                "SELECT DISTINCT domain_id FROM postmaster_stats WHERE postmaster_domain = ? AND domain_id != ?",
+                (name, owner_id))}
+            if losers:
+                spam_history_changed |= losers | {owner_id}
         for table in tables:
             changed += conn.execute(f"UPDATE {table} SET domain_id = ? WHERE {col} = ? AND domain_id != ?",
                                     (owner_id, name, owner_id)).rowcount
@@ -2100,6 +2107,37 @@ def reattribute_provider_rows(conn, matches: dict, provider: str) -> int:
             else:
                 conn.execute("UPDATE action_items SET domain_id = ? WHERE id = ?", (owner_id, item["id"]))
             changed += 1
+    for domain_id in spam_history_changed:
+        recompute_health_spam_history(conn, domain_id)
+    return changed
+
+
+def recompute_health_spam_history(conn, domain_id: int) -> int:
+    """Re-derives the Gmail spam rate and score in this domain's stored health
+    snapshots from the Postmaster rows it owns now. A snapshot froze whichever
+    row was newest for its domain_id, so rows filed under the wrong owner
+    wrote the wrong spam rate into history: until 2026-11-13 aikyamjobs.org's
+    snapshots read ats.aikyamjobs.org's 0% for seven weeks while its own rate
+    was 0.27-4.4%, scoring ~97 instead of ~72. The day's first sweep takes the
+    snapshot before its own Postmaster check, so a snapshot's reading is the
+    newest one checked before its day began (true of every stored snapshot of
+    every unaffected domain, 2026-11-25). Returns snapshots changed."""
+    click_benchmark = float(ensure_default_settings(conn).get("campaign_click_benchmark", 0.033))
+    changed = 0
+    for snap in conn.execute("SELECT * FROM domain_health_snapshots WHERE domain_id = ?", (domain_id,)).fetchall():
+        row = conn.execute(
+            """SELECT spam_rate FROM postmaster_stats WHERE domain_id = ? AND checked_at < ?
+               ORDER BY checked_at DESC, id DESC LIMIT 1""",
+            (domain_id, snap["snapshot_date"]),
+        ).fetchone()
+        spam_rate = row["spam_rate"] if row else None
+        if spam_rate == snap["postmaster_spam_rate"]:
+            continue
+        score = health_score_from(snap["pass_rate"], spam_rate, snap["bounce_rate"], snap["complaint_rate"],
+                                  snap["click_rate"], click_benchmark)
+        conn.execute("UPDATE domain_health_snapshots SET postmaster_spam_rate = ?, health_score = ? WHERE id = ?",
+                     (spam_rate, score, snap["id"]))
+        changed += 1
     return changed
 
 

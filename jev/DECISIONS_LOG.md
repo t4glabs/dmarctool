@@ -2808,3 +2808,21 @@ audience_fit / honesty_calibration / natural_voice (+ contradiction_check for pa
 - Real bug found on the way (not copy): Postmaster rows are attributed to the first tracked suffix, so
   ats.aikyamjobs.org's all-0% days were averaged into aikyamjobs.org's spam rate (reported ~0.28% "normal
   range"; its own rate is ~0.53%, above Google's 0.30%). The report now selects Postmaster data by name.
+
+## 2026-11-25 -- Google's overall verdict line, and the open-count tooltip
+
+Trigger: aikyamjobs.org's report showed Google's overall verdict (DELIVERABILITY) instead of its failing
+spam rate, because the overall item was upserted last; and the overall line itself said Google "hasn't seen
+enough steady sending", which is MESSAGE_VOLUME_LOW's meaning, never raised as an item. The report now
+prefers a specific requirement; the overall line only shows alone (ats.aikyamjobs.org, whose spam-rate
+verdict follows aikyamjobs.org's). Criteria: audience_fit / honesty_calibration / natural_voice /
+contradiction_check, state = the ats section next to aikyamjobs.org's spam line, real rates.
+
+- Original: 43% clear / 14% calibrated / 46% person / contradiction 0.53.
+- Shipped: "your domain doesn't yet meet every one of its rules for sending lots of email. That's its
+  overall verdict, and it clears once the one rule being missed is met" 39% / 63% / 57% / 0.21.
+- Tried: "...built from its individual checks, and it clears once the failing one passes" 31-32% clear /
+  65-72% calibrated (less clear); "its overall grade for your mail is still a fail..." 23% / 56%; "it
+  doesn't think your mail meets all of its rules for sending in bulk yet..." 38% / 56%.
+- Dashboard open-count tooltip: dropped the false "e.g. Gmail's own image proxy" (Gmail only fetches
+  through it on open); new text within noise of the old (88% vs 92% calibrated, 73% person both).

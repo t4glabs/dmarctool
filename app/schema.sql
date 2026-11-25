@@ -563,8 +563,8 @@ CREATE INDEX IF NOT EXISTS idx_ses_campaign_clicks_campaign ON ses_campaign_clic
 
 -- Raw per-open log (ip/user-agent, one row per Open event) -- used by
 -- app.open_quality the same way ses_campaign_clicks is used for clicks:
--- telling apart a real open from an automated image pre-fetch (Gmail's own
--- image proxy, most visibly -- its fetches carry a distinctive user-agent).
+-- telling apart a real open from an automated image pre-fetch (a corporate
+-- security scanner; Gmail's own image proxy is a real open, see that module).
 -- NOTE this can only catch fetches that identify themselves; Apple Mail
 -- Privacy Protection deliberately mimics a real device/open and is not
 -- reliably detectable this way -- see app.open_quality's docstring.

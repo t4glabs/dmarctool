@@ -34,6 +34,8 @@ from app.analysis import (ensure_default_settings, likely_causal_senders, match_
                           reattribute_provider_rows, upsert_system_action)
 from app.config import get_secret
 from app.db import get_connection, init_db
+from app.labels import POSTMASTER_REQUIREMENT_LABELS
+from app.public_suffix import registrable_domain
 
 API_BASE = "https://gmailpostmastertools.googleapis.com/v2"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -55,6 +57,33 @@ STATS_METRICS = {"spam_rate": "SPAM_RATE", "delivery_error_rate": "DELIVERY_ERRO
 # MESSAGE_VOLUME_LOW. Raising an action item then produces the nonsensical
 # "0.000% spam, needs work, prune your list" flag the user hit, so we don't.
 RECOMMENDED_SPAM_RATE_CEILING = 0.001
+
+AUTH_REQUIREMENTS = {"DMARC_ALIGNMENT", "SPF_AND_DKIM"}
+
+
+def _overall_verdict_note(conn, postmaster_domain, failing, measured, window_days):
+    """Names what Google's overall "not compliant" verdict is made of: the
+    other requirements it marks NEEDS_WORK in the same check. A subdomain can
+    fail the spam rate on its parent's complaints (ats.aikyamjobs.org: 0.000%
+    of its own, flagged from the same check as aikyamjobs.org at 0.3%+), so
+    that case names the parent's rate too."""
+    if not failing:
+        return ""
+    names = ", ".join(POSTMASTER_REQUIREMENT_LABELS.get(r, r).lower() for r in failing)
+    note = f" This is Google's overall verdict; what it marks as failing: {names}."
+    if "USER_REPORTED_SPAM_RATE" in failing and measured is not None:
+        parent = registrable_domain(postmaster_domain)
+        row = conn.execute(
+            "SELECT spam_rate FROM postmaster_stats WHERE postmaster_domain=? ORDER BY checked_at DESC LIMIT 1",
+            (parent,),
+        ).fetchone() if parent != postmaster_domain else None
+        if (measured <= RECOMMENDED_SPAM_RATE_CEILING and row and row["spam_rate"] is not None
+                and row["spam_rate"] > RECOMMENDED_SPAM_RATE_CEILING):
+            note += (f" This domain's own spam rate is {measured:.3%} but {parent}'s is {row['spam_rate']:.3%}, "
+                     f"so Google is likely judging {parent} as a whole.")
+        else:
+            note += f" Measured spam rate: {measured:.3%} over the last {window_days}d."
+    return note
 
 
 def _refresh_access_token():
@@ -496,6 +525,7 @@ def run_postmaster_checks(conn, verbose: bool = True) -> None:
                 print(f"[postmaster]   {requirement}: {status}" + (f" ({reason})" if reason else ""))
 
             ref_key = f"{postmaster_domain}:{requirement}"
+            failing = [req for req, st, _ in compliance if st == "NEEDS_WORK" and req != "DELIVERABILITY"]
             # A spam-rate 'needs work' verdict is only a real, actionable
             # problem when the MEASURED rate is actually elevated. At/below
             # Google's recommended ceiling it's a data-confidence artifact on
@@ -520,11 +550,14 @@ def run_postmaster_checks(conn, verbose: bool = True) -> None:
                 if requirement == "USER_REPORTED_SPAM_RATE" and stats and stats.get("spam_rate") is not None:
                     spam_note = f" (measured spam rate: {stats['spam_rate']:.3%} over the last {window_days}d)"
                 causal_note = ""
-                # DMARC alignment/SPF+DKIM/overall-deliverability flags are the ones a
-                # currently-failing sender can plausibly explain -- TLS/unsubscribe
-                # requirements are unrelated to sender authentication, so skip those.
-                if requirement in ("DMARC_ALIGNMENT", "SPF_AND_DKIM") or (
+                # A currently-failing sender can only explain an authentication
+                # verdict, so the overall-deliverability flag lists them only when
+                # one of those is failing too. It used to list them whatever the
+                # cause: aikyamjobs.org's (spam rate only) named recipients'
+                # security filters as the "possible cause" (fixed 2026-11-25).
+                if requirement in AUTH_REQUIREMENTS or (
                     requirement == "DELIVERABILITY" and reason == "SENDER_NOT_COMPLIANT"
+                    and AUTH_REQUIREMENTS & set(failing)
                 ):
                     causal = likely_causal_senders(conn, domain_id, domain_name, settings, skip_lookup=False)
                     if causal:
@@ -533,11 +566,14 @@ def run_postmaster_checks(conn, verbose: bool = True) -> None:
                             for c in causal
                         )
                         causal_note = f"\n\nPossible cause -- currently-failing sending source(s):\n{bullets}"
+                verdict_note = ""
+                if requirement == "DELIVERABILITY" and reason == "SENDER_NOT_COMPLIANT":
+                    verdict_note = _overall_verdict_note(conn, postmaster_domain, failing, measured, window_days)
                 upsert_system_action(
                     conn, domain_id, "postmaster_compliance", ref_key,
                     f"{domain_name}: Gmail flags {requirement.replace('_', ' ').lower()} as needing work",
                     f"Google's Postmaster Tools reports this as NEEDS_WORK for {postmaster_domain}."
-                    f"{spam_note}" + (f" Reason: {reason}." if reason else "") + causal_note,
+                    f"{spam_note}" + (f" Reason: {reason}." if reason else "") + verdict_note + causal_note,
                 )
             else:
                 conn.execute(

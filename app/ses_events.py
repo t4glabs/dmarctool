@@ -219,7 +219,7 @@ def _log_campaign_clicks(conn, domain_id, config_set, campaign_id, recipients):
 def _log_campaign_opens(conn, domain_id, config_set, campaign_id, recipients):
     """Raw per-open log (see ses_campaign_opens in schema.sql) -- lets
     app.open_quality flag opens that are an automated image pre-fetch (e.g.
-    Gmail's own image proxy) rather than a person actually reading the
+    a corporate security scanner) rather than a person actually reading the
     message, which ses_campaign_recipients' single opened=0/1 flag per
     recipient can't do on its own."""
     for r in recipients:

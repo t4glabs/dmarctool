@@ -913,7 +913,12 @@ def domain_detail(request: Request, name: str, flash: str = None):
     postmaster_reason_by_ref_key = {
         f"{row['postmaster_domain']}:{row['requirement']}": row["reason"] for row in postmaster_compliance
     }
-    postmaster_causal_senders = likely_causal_senders(conn, domain_id, domain["name"], settings)
+    # Failing senders can only explain Google's authentication verdicts (same
+    # rule as postmaster.py's action item), so they're named only while one fails.
+    postmaster_causal_senders = likely_causal_senders(conn, domain_id, domain["name"], settings) if any(
+        row["status"] == "NEEDS_WORK" and row["requirement"] in ("DMARC_ALIGNMENT", "SPF_AND_DKIM")
+        for row in postmaster_compliance
+    ) else []
     postmaster_spam_sparkline = spam_rate_sparkline(postmaster_daily_series(conn, domain_id, days=60))
 
     ses_window_days = int(settings["ses_stats_window_days"])

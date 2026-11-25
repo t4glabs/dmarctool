@@ -1433,8 +1433,11 @@ _POSTMASTER_REQUIREMENT_STORY = {
     # generic fallback because of this and the missing DMARC_POLICY key below.
     "USER_REPORTED_SPAM_RATE": ("more of your recipients marked your mail as spam than its guidance allows. "
                                  "That's the one number that most directly decides whether you reach the inbox"),
-    "DELIVERABILITY": ("it isn't yet confident about your mail overall, most often because it simply hasn't seen "
-                        "enough steady sending from your domain to judge it yet"),
+    # Only ever SENDER_NOT_COMPLIANT here (MESSAGE_VOLUME_LOW raises no item),
+    # so the old "hasn't seen enough steady sending" was wrong whenever it
+    # showed (Jev 2026-11-25: 14% -> 63% calibrated).
+    "DELIVERABILITY": ("your domain doesn't yet meet every one of its rules for sending lots of email. That's its "
+                        "overall verdict, and it clears once the one rule being missed is met"),
     # Added alongside the USER_REPORTED_SPAM_RATE fix above -- a real,
     # currently-live requirement value with no story at all before now.
     # Distinct from DMARC_ALIGNMENT (a specific message's "from" address not
@@ -1611,15 +1614,20 @@ def _list_hygiene(conn, domain_id: int, start_str: str, end_str: str):
 def _postmaster_story(conn, domain_id: int):
     """Names the specific Google requirement rather than saying "something
     needed attention". The requirement is in the action item's ref_key as
-    "<postmaster_domain>:<REQUIREMENT>"."""
-    row = conn.execute(
-        """SELECT ref_key FROM action_items WHERE domain_id=? AND category='postmaster_compliance'
-           AND status='open' ORDER BY updated_at DESC LIMIT 1""",
-        (domain_id,),
-    ).fetchone()
-    if not row or not row["ref_key"] or ":" not in row["ref_key"]:
+    "<postmaster_domain>:<REQUIREMENT>". A specific requirement wins over
+    DELIVERABILITY, Google's overall verdict made of the others: it used to
+    win by being upserted last, so aikyamjobs.org's report described the
+    overall verdict instead of its failing spam rate."""
+    requirements = [
+        r["ref_key"].split(":", 1)[1] for r in conn.execute(
+            """SELECT ref_key FROM action_items WHERE domain_id=? AND category='postmaster_compliance'
+               AND status='open' ORDER BY updated_at DESC, id DESC""",
+            (domain_id,),
+        ) if r["ref_key"] and ":" in r["ref_key"]
+    ]
+    if not requirements:
         return None
-    requirement = row["ref_key"].split(":", 1)[1]
+    requirement = next((r for r in requirements if r != "DELIVERABILITY"), requirements[0])
     story = _POSTMASTER_REQUIREMENT_STORY.get(requirement)
     return f"Google told us {story}" if story else None
 
