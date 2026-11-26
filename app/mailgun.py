@@ -17,7 +17,9 @@ domain or any subdomain, e.g. `mails.pattic.org` under tracked `pattic.org`):
     shared across several websites/campaigns (a common Aikyam setup) -- the
     stats/total endpoint above only gives one blended number for the whole
     Mailgun domain, which hides which specific sender identity is actually
-    causing an elevated bounce/complaint rate.
+    causing an elevated bounce/complaint rate. The same breakdown also shows
+    mail whose From address is on another domain entirely (mailgun_foreign_from,
+    see foreign_from_domains()).
 
 Uses stdlib `urllib` (no new dependency) and the API key in secrets.env --
 never hardcoded, never stored in the SQLite DB. If no key is configured, this
@@ -38,6 +40,9 @@ from app.analysis import (ensure_default_settings, match_provider_domains, reatt
                           upsert_system_action)
 from app.bounce_reasons import categorize_bounce
 from app.config import get_secret
+from app.dns_check import parse_dmarc_tags
+from app.dns_lookup import txt as dns_txt
+from app.public_suffix import registrable_domain
 from app.db import get_connection, init_db
 
 API_BASE = "https://api.mailgun.net/v3"
@@ -399,6 +404,83 @@ def _identity_breakdown_note(breakdown: dict, window_days: int, top_n: int = 5) 
     return f"\n\nBy sender identity (last {window_days}d):\n{bullets}"
 
 
+# Messages from one other domain, within the event window, before it's
+# raised: a single stray message is more likely a one-off test than a site
+# set up to send that way.
+MIN_FOREIGN_FROM_MESSAGES = 3
+
+
+def foreign_from_domains(mailgun_domain: str, breakdown: dict) -> dict:
+    """{registered From domain: {"addresses": [...], "sent": n}} for mail sent
+    through `mailgun_domain` whose From address is on a different registered
+    domain. Mailgun signs (DKIM) and bounces (SPF) that mail as the Mailgun
+    domain, so it can never pass DMARC for the domain in its From line, and
+    its bounces and complaints land on the Mailgun domain's reputation.
+    Subdomains of the same organisation (blog.arpo.in via mails.arpo.in) align
+    under relaxed alignment and aren't counted. Found 2026-11-26: Dil Se and
+    Bharat Ingenuity's Ghost sites sending through aikyamsolve.org's SMTP
+    login, and Parivartan's sign-up emails going out as noreply@mywebsite.com.
+    Mailgun-routed (forwarded inbound) mail would show up here too; no domain
+    on the account forwards today."""
+    own = registrable_domain(mailgun_domain)
+    found = {}
+    for addr, c in breakdown.items():
+        host = addr.rpartition("@")[2]
+        if not host or registrable_domain(host) == own:
+            continue
+        entry = found.setdefault(registrable_domain(host), {"addresses": set(), "sent": 0})
+        entry["addresses"].add(addr)
+        entry["sent"] += c["delivered"] + c["failed"]
+    return {d: {"addresses": sorted(e["addresses"]), "sent": e["sent"]}
+            for d, e in found.items() if e["sent"] >= MIN_FOREIGN_FROM_MESSAGES}
+
+
+def _dmarc_consequence(domain: str) -> str:
+    """What the From domain's own DMARC record means for this mail, read live
+    (the domain is often one Vigil doesn't track)."""
+    records = dns_txt(f"_dmarc.{domain}")
+    if records is None:
+        return f"couldn't look up {domain}'s DMARC record just now"
+    record = next((r for r in records if r.lower().startswith("v=dmarc1")), None)
+    if record is None:
+        return f"{domain} has no DMARC record, so receivers let it through without checking"
+    p = parse_dmarc_tags(record).get("p", "").lower()
+    if p == "reject":
+        return f"{domain}'s DMARC policy is p=reject, so receivers that follow it refuse this mail"
+    if p == "quarantine":
+        return f"{domain}'s DMARC policy is p=quarantine, so receivers that follow it send this mail to spam"
+    return f"{domain}'s DMARC policy is p=none, so it's delivered but counted as failing"
+
+
+def update_foreign_from_item(conn, domain_id, domain_name, mailgun_domain, foreign, consequences, window_days):
+    """Raises mailgun_foreign_from while this Mailgun domain's event window
+    holds mail sent as another domain; clears it once it doesn't."""
+    if not foreign:
+        conn.execute(
+            """UPDATE action_items SET status='dismissed', resolved_at=datetime('now')
+               WHERE category='mailgun_foreign_from' AND ref_key=? AND status='open'""",
+            (mailgun_domain,),
+        )
+        return
+    tracked = {r["name"] for r in conn.execute("SELECT name FROM domains")}
+    lines = []
+    for dom, e in sorted(foreign.items(), key=lambda kv: -kv[1]["sent"]):
+        lines.append(
+            f"• {', '.join(e['addresses'])}: {e['sent']} message{'s' if e['sent'] != 1 else ''}. "
+            f"{consequences.get(dom) or ''}"
+            + (". " if consequences.get(dom) else "")
+            + ("It's one of your tracked domains." if dom in tracked else "Vigil doesn't track this domain.")
+        )
+    upsert_system_action(
+        conn, domain_id, "mailgun_foreign_from", mailgun_domain,
+        f"{domain_name}: {mailgun_domain} is also sending as {', '.join(sorted(foreign))}",
+        f"Mailgun's log for {mailgun_domain} over the last {window_days} days has mail whose From address is on "
+        f"another domain:\n" + "\n".join(lines)
+        + f"\nThis mail is signed and bounced as {mailgun_domain}, so it can't pass DMARC for the domain it says "
+        f"it's from, and its bounces and complaints count against {mailgun_domain}.",
+    )
+
+
 def _stale(conn, mailgun_domain, recheck_hours):
     row = conn.execute(
         "SELECT MAX(checked_at) as last_checked FROM mailgun_stats WHERE mailgun_domain=?", (mailgun_domain,)
@@ -500,6 +582,12 @@ def run_mailgun_checks(conn, verbose: bool = True) -> None:
                 to_check, ex.map(lambda mg: _fetch_all(mg, api_key, window_days, events_window_days), to_check)
             ))
 
+    # Mail sent as other domains, with each one's DMARC record looked up here,
+    # before the write loop below, so no transaction waits on DNS.
+    foreign = {mg: foreign_from_domains(mg, fetched[mg]["identity"][0])
+               for mg in to_check if not fetched[mg]["identity"][2]}
+    consequences = {d: _dmarc_consequence(d) for doms in foreign.values() for d in doms}
+
     for mailgun_domain in to_check:
         domain_id, domain_name = matches[mailgun_domain]
 
@@ -542,6 +630,8 @@ def run_mailgun_checks(conn, verbose: bool = True) -> None:
                      f["subject"], f["category"], f["reason"], f["mailgun_reason"], f["bounce_kind"],
                      f["occurred_at"]),
                 )
+            update_foreign_from_item(conn, domain_id, domain_name, mailgun_domain, foreign[mailgun_domain],
+                                     consequences, events_window_days)
 
         breakdown, breakdown_err = fetched[mailgun_domain]["breakdown"]
         if breakdown_err and verbose:

@@ -928,6 +928,26 @@ CREATE TABLE IF NOT EXISTS mailgun_deferrals (
 );
 CREATE INDEX IF NOT EXISTS idx_mailgun_deferrals_domain ON mailgun_deferrals(domain_id, first_deferred_at);
 
+-- Sign-up confirmation emails ("Complete your sign up", "Confirm your
+-- subscription") sent through Mailgun, from the same event pass, so
+-- app.signup_abuse can see one person being signed up to several of our sites
+-- at once. The recipient is kept only as a hash: matching across sites needs
+-- nothing more. Pruned after app.signup_abuse.RETENTION_DAYS.
+CREATE TABLE IF NOT EXISTS mailgun_signup_mail (
+    id                 INTEGER PRIMARY KEY,
+    domain_id          INTEGER NOT NULL REFERENCES domains(id),
+    mailgun_domain     TEXT NOT NULL,
+    message_id         TEXT NOT NULL,
+    recipient_hash     TEXT NOT NULL,
+    from_address       TEXT NOT NULL,
+    subject            TEXT,
+    sent_at            TEXT NOT NULL,                -- first delivery attempt
+    delivered          INTEGER NOT NULL DEFAULT 0,
+    flood_refused      INTEGER NOT NULL DEFAULT 0,   -- provider said the inbox is receiving mail too fast
+    UNIQUE(mailgun_domain, message_id, recipient_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_mailgun_signup_mail_sent ON mailgun_signup_mail(sent_at);
+
 -- Per-receiver measurement of whether DMARC's pct= is still honoured (see
 -- app/pct_watch.py): RFC 9989 removed pct, so a receiver adopting it applies
 -- the full policy regardless. Portfolio-wide (receiver behaviour, not a

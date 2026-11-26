@@ -187,6 +187,11 @@ _OPERATOR_ONLY_CATEGORIES = {
     # matters to Aikyam's own monitoring (no data reaches Vigil); the org's
     # protection is unchanged by it.
     "dmarc_no_rua",
+    # mailgun_foreign_from and signup_form_abuse (2026-11-26) are fixed on the
+    # Ghost servers and Mailgun account Aikyam runs, not by the reader, and
+    # signup_form_abuse's evidence names other clients' sites. A Jev probe of a
+    # reader-facing line came back vague (54%) and overclaiming (44%).
+    "mailgun_foreign_from", "signup_form_abuse",
 }
 
 # Categories that are real and worth telling a beneficiary about, but never

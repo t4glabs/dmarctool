@@ -2826,3 +2826,23 @@ contradiction_check, state = the ats section next to aikyamjobs.org's spam line,
   doesn't think your mail meets all of its rules for sending in bulk yet..." 38% / 56%.
 - Dashboard open-count tooltip: dropped the false "e.g. Gmail's own image proxy" (Gmail only fetches
   through it on open); new text within noise of the old (88% vs 92% calibrated, 73% person both).
+
+## 2026-11-26 -- Two new operator items: mail sent as another domain, sign-up form flooding
+
+Trigger: a Mailgun audit found Dil Se and Bharat Ingenuity sending through aikyamsolve.org, Parivartan's sign-up
+mail going out as noreply@mywebsite.com, and the same 4 people signed up to 7 of our Ghost sites within minutes,
+five times in three days. Both are operator dashboard items (mailgun_foreign_from, signup_form_abuse). State told
+Jev the reader is the operator who runs the Ghost servers and Mailgun, not a client.
+
+- signup_form_abuse detail: original ("This is subscription bombing ... wears down its sending reputation") 28%
+  calibrated / 81% person; a softened "usual sign of ... under aikyamsolve.org's name" 28%; shipped "That
+  matches the pattern of subscription bombing ... Who is doing it can't be seen from here." 65% / 90% ("That
+  looks like ..." variant 59-65%).
+- signup_form_abuse fix note (switch off open sign-ups in Ghost, bot protection, check newest members):
+  99% concrete / 93% calibrated / 95% person. Shipped as tested.
+- mailgun_foreign_from detail 85% calibrated / 90% person; fix note 99% concrete / 97% calibrated / 94% person.
+  audience_fit low on both, as expected for DMARC terms aimed at the operator.
+- Client report: a reader-facing line ("Someone has been typing other people's email addresses into your
+  website's sign-up form ... we're closing the gap on our side") scored usefulness mostly 2-3 of 4, 44%
+  overstated, 54% vague. Both categories are operator-only; signup_form_abuse's evidence also names other
+  clients' sites.

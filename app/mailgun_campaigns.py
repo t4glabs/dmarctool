@@ -56,6 +56,7 @@ from app.analysis import ensure_default_settings
 from app.config import get_secret
 from app.mailgun import API_BASE, _get, list_mailgun_domains, match_tracked_domains
 from app.mailgun_deferrals import record_deferrals, update_throttle_action_items
+from app.signup_abuse import is_flood_refusal, is_signup_subject, record_signups, update_signup_abuse_items
 
 # Tags Ghost puts on bulk newsletter sends (and on nothing else).
 NEWSLETTER_TAGS = {"bulk-email", "ghost-email"}
@@ -113,13 +114,15 @@ def _fetch_event_pages(mailgun_domain, api_key, event, begin, limit=300):
 
 def fetch_campaigns(mailgun_domain, api_key, window_days, min_recipients,
                      tracking_open=None, tracking_click=None):
-    """Returns (campaigns, deferrals, error). Each campaign is a dict of raw
-    counts -- see the module docstring for how sends are grouped and how
-    newsletters are told apart from Ghost's transactional mail. `deferrals`
-    is one record per (message, recipient) that got a temporary refusal, for
-    app.mailgun_deferrals -- built from this same event pass, since these
-    temporary-failure events are the only place the receiving server's
-    reason ever appears and Mailgun expires them within days."""
+    """Returns (campaigns, deferrals, signups, error). Each campaign is a dict
+    of raw counts -- see the module docstring for how sends are grouped and
+    how newsletters are told apart from Ghost's transactional mail.
+    `deferrals` is one record per (message, recipient) that got a temporary
+    refusal, for app.mailgun_deferrals -- built from this same event pass,
+    since these temporary-failure events are the only place the receiving
+    server's reason ever appears and Mailgun expires them within days.
+    `signups` is one record per (message, recipient) of sign-up confirmation
+    mail, for app.signup_abuse."""
     begin = email.utils.format_datetime(
         datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=window_days)
     )
@@ -251,8 +254,18 @@ def fetch_campaigns(mailgun_domain, api_key, window_days, min_recipients,
 
     campaigns = []
     deferrals = []
+    signups = []
     for key, g in groups.items():
         addr, subject = key
+        if is_signup_subject(subject):
+            for triple in triples_by_key[key]:
+                d = deferred.get(triple)
+                signups.append({
+                    "message_id": triple[2], "recipient": triple[1], "from_address": addr, "subject": subject,
+                    "sent_ts": first_attempt[triple], "delivered": outcomes.get(triple) == "delivered",
+                    "flood_refused": bool(d) and is_flood_refusal(d["reason"], d["enhanced_code"],
+                                                                  d["mx_host"] or mx_hosts.get(triple)),
+                })
         delivered = len(delivered_by_key[key])
         msgids = max(len(g["message_ids"]), 1)
         recipients_per_message = delivered / msgids
@@ -314,7 +327,7 @@ def fetch_campaigns(mailgun_domain, api_key, window_days, min_recipients,
                                   if starts else None),
         })
     campaigns.sort(key=lambda c: (c["send_day"] or "", c["delivered"]), reverse=True)
-    return campaigns, deferrals, None
+    return campaigns, deferrals, signups, None
 
 
 def _stale(conn, mailgun_domain, recheck_hours):
@@ -371,7 +384,7 @@ def run_mailgun_campaign_sync(conn, verbose: bool = True) -> None:
                 (mailgun_domain, domain_id, web_scheme,
                  None if t_open is None else int(t_open), None if t_click is None else int(t_click)),
             )
-        campaigns, deferrals, cerr = fetch_campaigns(mailgun_domain, api_key, window_days, min_recipients,
+        campaigns, deferrals, signups, cerr = fetch_campaigns(mailgun_domain, api_key, window_days, min_recipients,
                                                       tracking_open=t_open, tracking_click=t_click)
         if cerr:
             if verbose:
@@ -416,6 +429,7 @@ def run_mailgun_campaign_sync(conn, verbose: bool = True) -> None:
             total += 1
         record_deferrals(conn, domain_id, mailgun_domain, deferrals)
         update_throttle_action_items(conn, domain_id, domain_name, mailgun_domain, throttle_lookback_days)
+        record_signups(conn, domain_id, mailgun_domain, signups)
         conn.execute(
             """INSERT INTO mailgun_campaign_scans (mailgun_domain, scanned_at) VALUES (?, datetime('now'))
                ON CONFLICT(mailgun_domain) DO UPDATE SET scanned_at=datetime('now')""",
@@ -428,6 +442,9 @@ def run_mailgun_campaign_sync(conn, verbose: bool = True) -> None:
         conn.commit()
         if verbose and campaigns:
             print(f"[mailgun-campaigns] {mailgun_domain} ({domain_name}): {len(campaigns)} newsletter(s)")
+    # Across every domain at once, whether or not it was rescanned this run:
+    # one person signed up to several of our sites only shows up together.
+    update_signup_abuse_items(conn, matches)
     conn.commit()
     if verbose:
         print(f"[mailgun-campaigns] {total} newsletter campaign(s) recorded")

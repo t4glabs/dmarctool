@@ -2028,12 +2028,14 @@ def mailgun_daily_series(conn, domain_id: int, days: int = 60):
 _PROVIDER_TABLES = {
     "mailgun": ("mailgun_domain", ("mailgun_stats", "mailgun_daily_stats", "mailgun_suppressions",
                                    "mailgun_identity_stats", "mailgun_identity_failures", "mailgun_campaigns",
-                                   "mailgun_deferrals", "mailgun_domain_settings", "mailgun_failure_log")),
+                                   "mailgun_deferrals", "mailgun_domain_settings", "mailgun_failure_log",
+                                   "mailgun_signup_mail")),
     "postmaster": ("postmaster_domain", ("postmaster_stats", "postmaster_daily_stats", "postmaster_compliance")),
 }
 # Items whose ref_key is the provider domain (Mailgun) or "<postmaster domain>:<requirement>".
 _PROVIDER_ITEM_CATEGORIES = {
-    "mailgun": ("mailgun_new_suppressions", "mailgun_reputation", "mailgun_throttled"),
+    "mailgun": ("mailgun_new_suppressions", "mailgun_reputation", "mailgun_throttled", "mailgun_foreign_from",
+                "signup_form_abuse"),
     "postmaster": ("postmaster_compliance",),
 }
 

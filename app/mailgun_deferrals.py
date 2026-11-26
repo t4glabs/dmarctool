@@ -139,7 +139,9 @@ def classify_deferral(reason, enhanced_code=None, mx_host=None):
         return "mailbox_full"
     if "greylist" in text or "graylist" in text:
         return "greylisted"
-    if code == "4.2.1" or "receiving mail at a rate" in text:
+    # Gmail: "receiving mail at a rate that prevents additional messages";
+    # Yahoo: "User is receiving mail too quickly".
+    if code == "4.2.1" or "receiving mail at a rate" in text or "receiving mail too quickly" in text:
         return "recipient_busy"
     return "other"
 
