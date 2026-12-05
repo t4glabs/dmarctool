@@ -30,6 +30,7 @@ checked."
 """
 
 import datetime
+import email.utils
 
 from app.analysis import all_domains, upsert_system_action
 from app.bounce_reasons import PERMANENT_CATEGORIES, categorize_bounce
@@ -40,8 +41,8 @@ MAX_EXAMPLES = 5
 def _chronic_watermark(conn, domain_id: int):
     """The last time the operator marked this domain's chronic-transient
     reminder done -- i.e. "I've reviewed and pruned this batch." Only usable
-    as real acknowledgment memory for SES (see the SES-vs-Mailgun note on
-    _mailgun_chronic below): SES's last_seen_at only moves when a genuinely
+    as acknowledgment memory where a date only moves on a fresh failure
+    (_mailgun_chronic uses Mailgun's own bounce date): SES's last_seen_at only moves when a genuinely
     NEW bounce/complaint EVENT arrives for that address, so an address that
     was actually removed from the sending list simply stops generating new
     events and its last_seen_at freezes at its pre-acknowledgment value --
@@ -83,21 +84,29 @@ def _ses_chronic(conn, domain_id: int, min_occurrences: int, min_days: int, wate
     return out
 
 
-def _mailgun_chronic(conn, domain_id: int, min_days: int):
-    """No acknowledgment memory here, unlike SES above -- a real data
-    limitation, not an oversight. mailgun_suppressions.last_checked_at is
-    touched on EVERY periodic sync for every address still on Mailgun's own
-    suppression list, whether or not a fresh send was actually attempted
-    (Mailgun's suppression list is a static roster it keeps forever, not an
-    event stream) -- so it can't distinguish "still actively bouncing" from
-    "pruned from Listmonk months ago but Mailgun still lists it". Marking the
-    reminder done here just clears it for the current check; it reappears
-    next cycle as a standing nudge rather than a one-time check-off. In
-    practice this rarely matters: Mailgun contributes ~0 of most domains'
-    chronic-transient list, SES dominates (confirmed: 220/220 on pattic.org)."""
+def _mailgun_bounce_date(r):
+    """When Mailgun recorded the bounce (suppressed_at, "Mon, 02 Jun 2025
+    10:30:58 UTC"), in this module's timestamp format; Vigil's first sync
+    date if it's missing."""
+    try:
+        return email.utils.parsedate_to_datetime(r["suppressed_at"]).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return r["first_seen_at"]
+
+
+def _mailgun_chronic(conn, domain_id: int, min_days: int, watermark):
+    """Addresses on Mailgun's own bounce list whose reason doesn't read as
+    permanent. Mailgun never mails a listed address again, so its bounce date
+    (suppressed_at) only changes if the address was taken off the list and
+    bounced again: that's the acknowledgment memory, like SES's last_seen_at.
+    last_checked_at can't be (it's touched on every sync while Mailgun still
+    lists the address). Until 2026-12-05 this had no memory at all, and
+    aikyamjobs.org's reminder came back after every mark-done for two
+    addresses Mailgun had suppressed in 2025, on a Mailgun domain since
+    deleted."""
     cutoff = (datetime.datetime.utcnow() - datetime.timedelta(days=min_days)).strftime("%Y-%m-%d %H:%M:%S")
     rows = conn.execute(
-        """SELECT email, first_seen_at, last_checked_at, reason
+        """SELECT email, first_seen_at, last_checked_at, reason, suppressed_at
            FROM mailgun_suppressions
            WHERE domain_id = ? AND kind = 'bounce' AND first_seen_at <= ?""",
         (domain_id, cutoff),
@@ -107,9 +116,12 @@ def _mailgun_chronic(conn, domain_id: int, min_days: int):
         category = categorize_bounce(r["reason"], None)
         if category in PERMANENT_CATEGORIES:
             continue
+        bounced = _mailgun_bounce_date(r)
+        if watermark and bounced <= watermark:
+            continue  # acknowledged, and Mailgun hasn't recorded a bounce since
         out.append({
             "email": r["email"], "source": "Mailgun", "occurrences": None,
-            "first_seen": r["first_seen_at"], "last_seen": r["last_checked_at"], "category": category,
+            "first_seen": bounced, "last_seen": r["last_checked_at"], "category": category,
         })
     return out
 
@@ -120,7 +132,7 @@ def _mailgun_repeat_soft(conn, domain_id: int, min_occurrences: int, watermark):
     every newsletter tries again and fails again -- theigniteindia.com lost ~49
     readers per send this way with nothing to download. From mailgun_failure_log
     (kept past Mailgun's 5-day log), so unlike _mailgun_chronic above this has
-    an occurrence count AND acknowledgment memory: a marked-done address only
+    an occurrence count; like it, acknowledgment memory: a marked-done address only
     comes back if it fails again after that."""
     rows = conn.execute(
         """SELECT f.recipient AS email, MIN(f.occurred_at) AS first_seen, MAX(f.occurred_at) AS last_seen,
@@ -144,12 +156,12 @@ def chronic_transient_bounces(conn, domain_id: int, min_occurrences: int, min_da
     longer than a fresh recovery would take, or across enough distinct sends
     that it plainly isn't a one-off -- i.e. actually dead in practice, just
     never escalated to a permanent bounce by the ESP itself. Sorted worst
-    (most persistent) first. Once you've marked the reminder done, an SES
+    (most persistent) first. Once you've marked the reminder done, an
     address only reappears if it's genuinely bounced again since -- if you
     actually pruned it, it stays cleared (see _chronic_watermark)."""
     watermark = _chronic_watermark(conn, domain_id)
     found = (_ses_chronic(conn, domain_id, min_occurrences, min_days, watermark)
-             + _mailgun_chronic(conn, domain_id, min_days))
+             + _mailgun_chronic(conn, domain_id, min_days, watermark))
     seen = {f["email"].lower() for f in found}
     found += [f for f in _mailgun_repeat_soft(conn, domain_id, min_occurrences, watermark)
               if f["email"].lower() not in seen]
@@ -178,9 +190,8 @@ def run_chronic_bounce_checks(conn, verbose: bool = True) -> None:
                 f"{min_occurrences}+ separate sends, without ever succeeding or being formally suppressed as "
                 f"permanent -- in practice they're dead, just never escalated by Mailgun/SES itself. "
                 f"Examples: {examples}{more}. Download the suppressions CSV on this domain's page (now includes "
-                f"these) and prune them from Listmonk/Ghost like a permanent bounce, then mark this done -- SES "
-                f"addresses you've genuinely removed won't reappear (only ones still actively bouncing will); "
-                f"Mailgun ones don't have that same memory and reappear each cycle as a standing reminder.",
+                f"these) and prune them from Listmonk/Ghost like a permanent bounce, then mark this done -- "
+                f"addresses you've genuinely removed won't reappear (only ones still actively bouncing will).",
             )
         else:
             conn.execute(
